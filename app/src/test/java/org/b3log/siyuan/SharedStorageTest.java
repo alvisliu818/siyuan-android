@@ -16,6 +16,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Base64;
 
 public final class SharedStorageTest {
     @Rule
@@ -133,6 +135,109 @@ public final class SharedStorageTest {
         expectFailure(() -> SharedStorage.read(root, "Download/missing.txt", "", "4"));
         expectFailure(() -> SharedStorage.list(root, "Download/missing"));
         expectFailure(() -> SharedStorage.read(root, "Download/data.txt" + '\0', "", "4"));
+    }
+
+    @Test
+    public void createsDirectoriesIdempotentlyAndRejectsFiles() throws Exception {
+        final JSONObject result = SharedStorage.mkdir(root, "Download/new/nested");
+        assertTrue(new File(download, "new/nested").isDirectory());
+        assertEquals(new File(download, "new/nested").getCanonicalPath(), result.getString("path"));
+        SharedStorage.mkdir(root, "Download/new/nested");
+
+        write(new File(download, "file.txt"), "x");
+        expectFailure(() -> SharedStorage.mkdir(root, "Download/file.txt"));
+        expectFailure(() -> SharedStorage.mkdir(root, "../outside"));
+    }
+
+    @Test
+    public void writesTruncatesAndSetsMtimeAcrossChunks() throws Exception {
+        write(new File(download, "data.txt"), "old-content-longer");
+
+        final String first = Base64.getEncoder().encodeToString("hello ".getBytes(StandardCharsets.UTF_8));
+        final String second = Base64.getEncoder().encodeToString("world".getBytes(StandardCharsets.UTF_8));
+        final JSONObject part1 = SharedStorage.write(root, "Download/data.txt", "0", first, "11", "");
+        assertEquals(6, part1.getInt("written"));
+        assertEquals(6L, part1.getLong("size"));
+        assertFalse(part1.getBoolean("eof"));
+
+        final long mtime = 1700000000000L;
+        final JSONObject part2 = SharedStorage.write(root, "Download/data.txt", "6", second, "11", String.valueOf(mtime));
+        assertEquals(5, part2.getInt("written"));
+        assertEquals(11L, part2.getLong("size"));
+        assertTrue(part2.getBoolean("eof"));
+        assertEquals(mtime, new File(download, "data.txt").lastModified());
+
+        final JSONObject read = SharedStorage.read(root, "Download/data.txt", "0", "");
+        assertEquals("hello world", new String(Base64.getDecoder().decode(read.getString("base64")), StandardCharsets.UTF_8));
+
+        final JSONObject created = SharedStorage.write(root, "Download/sub/empty.txt", "0", "", "0", "");
+        assertEquals(0L, created.getLong("size"));
+        assertTrue(new File(download, "sub/empty.txt").isFile());
+    }
+
+    @Test
+    public void rejectsInvalidWriteRequests() throws Exception {
+        write(new File(download, "x"), "x");
+        assertTrue(new File(download, "folder").mkdirs());
+
+        expectFailure(() -> SharedStorage.write(root, "Download/folder", "0", "", "", ""));
+        expectFailure(() -> SharedStorage.write(root, "Download/x", "0", "!!!not-base64", "", ""));
+        expectFailure(() -> SharedStorage.write(root, "Download/x", "0", "YQ==", "0", ""));
+        expectFailure(() -> SharedStorage.write(root, "Download/x", "-1", "YQ==", "", ""));
+        expectFailure(() -> SharedStorage.write(root, "Download/x", "0", "YQ==", "abc", ""));
+        expectFailure(() -> SharedStorage.write(root, "Download/x", "0", "YQ==", "", "abc"));
+        expectFailure(() -> SharedStorage.write(root, "../outside/evil.txt", "0", "YQ==", "", ""));
+        expectFailure(() -> SharedStorage.write(root, "Android/data/evil.txt", "0", "YQ==", "", ""));
+    }
+
+    @Test
+    public void removesFilesAndDirectoriesRecursively() throws Exception {
+        assertTrue(new File(download, "tree/child").mkdirs());
+        write(new File(download, "tree/child/a.txt"), "a");
+        write(new File(download, "file.txt"), "b");
+
+        assertTrue(SharedStorage.remove(root, "Download/tree").getBoolean("removed"));
+        assertFalse(new File(download, "tree").exists());
+        assertFalse(SharedStorage.remove(root, "Download/missing.txt").getBoolean("removed"));
+        assertTrue(SharedStorage.remove(root, "Download/file.txt").getBoolean("removed"));
+
+        expectFailure(() -> SharedStorage.remove(root, ""));
+        expectFailure(() -> SharedStorage.remove(root, "../outside"));
+    }
+
+    @Test
+    public void renamesEntriesAndAppliesMtime() throws Exception {
+        write(new File(download, "a.txt"), "hello");
+        final long mtime = 1700000001000L;
+        final JSONObject moved = SharedStorage.rename(root, "Download/a.txt", "Download/sub/b.txt", String.valueOf(mtime));
+        assertEquals(new File(download, "sub/b.txt").getCanonicalPath(), moved.getString("path"));
+        assertFalse(new File(download, "a.txt").exists());
+        assertEquals("hello", new String(Files.readAllBytes(new File(download, "sub/b.txt").toPath()), StandardCharsets.UTF_8));
+        assertEquals(mtime, new File(download, "sub/b.txt").lastModified());
+
+        write(new File(download, "c.txt"), "c");
+        expectFailure(() -> SharedStorage.rename(root, "Download/c.txt", "Download/sub/b.txt", ""));
+        expectFailure(() -> SharedStorage.rename(root, "Download/missing.txt", "Download/x.txt", ""));
+        expectFailure(() -> SharedStorage.rename(root, "", "Download/x.txt", ""));
+        expectFailure(() -> SharedStorage.rename(root, "Download/c.txt", "../outside/x.txt", ""));
+    }
+
+    @Test
+    public void statsExistingAndMissingEntries() throws Exception {
+        write(new File(download, "a.txt"), "12345");
+        final JSONObject file = SharedStorage.stat(root, "Download/a.txt");
+        assertTrue(file.getBoolean("exists"));
+        assertFalse(file.getBoolean("isDir"));
+        assertEquals(5L, file.getLong("size"));
+        assertTrue(file.getLong("updated") > 0);
+
+        final JSONObject dir = SharedStorage.stat(root, "Download");
+        assertTrue(dir.getBoolean("exists"));
+        assertTrue(dir.getBoolean("isDir"));
+
+        final JSONObject missing = SharedStorage.stat(root, "Download/missing");
+        assertFalse(missing.getBoolean("exists"));
+        expectFailure(() -> SharedStorage.stat(root, "../outside"));
     }
 
     private static void write(final File file, final String content) throws IOException {

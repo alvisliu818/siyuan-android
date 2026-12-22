@@ -73,6 +73,7 @@ public final class JSAndroid {
     private PendingExportFile pendingExportFile;
     private String pendingGalleryAsset;
     private final Object sharedStorageLock = new Object();
+    private final Object sharedStorageIoLock = new Object();
     private String pendingSharedStorageRequest;
 
     private static final class PendingExportFile {
@@ -1051,28 +1052,56 @@ public final class JSAndroid {
 
     @JavascriptInterface
     public void listSharedDirAsync(final String requestID, final String path) {
-        if (StringUtils.isEmpty(requestID)) {
-            return;
-        }
-        new Thread(() -> {
-            try {
-                ensureSharedStorageAccess();
-                notifyNativeResult(requestID, true, SharedStorage.list(sharedStorageRoot(), path).toString());
-            } catch (final Exception e) {
-                notifyNativeResult(requestID, false, SharedStorage.describeError(e));
-            }
-        }, "siyuan-shared-storage").start();
+        runSharedStorageAsync(requestID, () -> SharedStorage.list(sharedStorageRoot(), path).toString());
     }
 
     @JavascriptInterface
     public void readSharedFileAsync(final String requestID, final String path, final String offset, final String maxBytes) {
+        runSharedStorageAsync(requestID, () -> SharedStorage.read(sharedStorageRoot(), path, offset, maxBytes).toString());
+    }
+
+    @JavascriptInterface
+    public void mkdirSharedDirAsync(final String requestID, final String path) {
+        runSharedStorageAsync(requestID, () -> SharedStorage.mkdir(sharedStorageRoot(), path).toString());
+    }
+
+    @JavascriptInterface
+    public void writeSharedFileAsync(final String requestID, final String path, final String offset,
+                                     final String dataBase64, final String total, final String mtimeMs) {
+        runSharedStorageAsync(requestID, () -> SharedStorage.write(sharedStorageRoot(), path, offset, dataBase64, total, mtimeMs).toString());
+    }
+
+    @JavascriptInterface
+    public void removeSharedEntryAsync(final String requestID, final String path) {
+        runSharedStorageAsync(requestID, () -> SharedStorage.remove(sharedStorageRoot(), path).toString());
+    }
+
+    @JavascriptInterface
+    public void renameSharedEntryAsync(final String requestID, final String fromPath, final String toPath, final String mtimeMs) {
+        runSharedStorageAsync(requestID, () -> SharedStorage.rename(sharedStorageRoot(), fromPath, toPath, mtimeMs).toString());
+    }
+
+    @JavascriptInterface
+    public void statSharedEntryAsync(final String requestID, final String path) {
+        runSharedStorageAsync(requestID, () -> SharedStorage.stat(sharedStorageRoot(), path).toString());
+    }
+
+    private interface SharedStorageTask {
+        String run() throws Exception;
+    }
+
+    private void runSharedStorageAsync(final String requestID, final SharedStorageTask task) {
         if (StringUtils.isEmpty(requestID)) {
             return;
         }
         new Thread(() -> {
             try {
                 ensureSharedStorageAccess();
-                notifyNativeResult(requestID, true, SharedStorage.read(sharedStorageRoot(), path, offset, maxBytes).toString());
+                final String payload;
+                synchronized (sharedStorageIoLock) {
+                    payload = task.run();
+                }
+                notifyNativeResult(requestID, true, payload);
             } catch (final Exception e) {
                 notifyNativeResult(requestID, false, SharedStorage.describeError(e));
             }
@@ -1106,6 +1135,10 @@ public final class JSAndroid {
         final JSONObject result = new JSONObject();
         try {
             result.put("granted", hasSharedStorageAccess());
+            final File root = Environment.getExternalStorageDirectory();
+            if (null != root) {
+                result.put("root", root.getAbsolutePath());
+            }
         } catch (final Exception e) {
             Utils.logError("JSAndroid", "build shared storage access result failed", e);
         }
