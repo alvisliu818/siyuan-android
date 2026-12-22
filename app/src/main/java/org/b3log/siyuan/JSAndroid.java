@@ -49,6 +49,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -71,6 +72,8 @@ public final class JSAndroid {
     private final Object exportFileLock = new Object();
     private PendingExportFile pendingExportFile;
     private String pendingGalleryAsset;
+    private final Object sharedStorageLock = new Object();
+    private String pendingSharedStorageRequest;
 
     private static final class PendingExportFile {
         private final String url;
@@ -1000,6 +1003,175 @@ public final class JSAndroid {
         } catch (final Exception e) {
             Utils.logError("js", "parse color [" + str + "] failed", e);
             return Color.parseColor("#212224");
+        }
+    }
+
+    @JavascriptInterface
+    public void getSharedStorageAccessAsync(final String requestID) {
+        if (StringUtils.isEmpty(requestID)) {
+            return;
+        }
+        notifyNativeResult(requestID, true, buildSharedStorageAccess().toString());
+    }
+
+    @JavascriptInterface
+    public void requestSharedStorageAccessAsync(final String requestID) {
+        if (StringUtils.isEmpty(requestID)) {
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            if (hasSharedStorageAccess()) {
+                notifyNativeResult(requestID, true, buildSharedStorageAccess().toString());
+                return;
+            }
+            final boolean busy;
+            synchronized (sharedStorageLock) {
+                busy = null != pendingSharedStorageRequest;
+                if (!busy) {
+                    pendingSharedStorageRequest = requestID;
+                }
+            }
+            if (busy) {
+                notifyNativeResult(requestID, false, "A shared storage permission request is already in progress");
+                return;
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    launchAllFilesAccessSettings();
+                } else {
+                    activity.launchSharedStoragePermissionRequest();
+                }
+            } catch (final Exception e) {
+                clearPendingSharedStorageRequest(requestID);
+                Utils.logError("JSAndroid", "request shared storage access failed", e);
+                notifyNativeResult(requestID, false, "Cannot open shared storage permission settings");
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void listSharedDirAsync(final String requestID, final String path) {
+        if (StringUtils.isEmpty(requestID)) {
+            return;
+        }
+        new Thread(() -> {
+            try {
+                ensureSharedStorageAccess();
+                notifyNativeResult(requestID, true, SharedStorage.list(sharedStorageRoot(), path).toString());
+            } catch (final Exception e) {
+                notifyNativeResult(requestID, false, SharedStorage.describeError(e));
+            }
+        }, "siyuan-shared-storage").start();
+    }
+
+    @JavascriptInterface
+    public void readSharedFileAsync(final String requestID, final String path, final String offset, final String maxBytes) {
+        if (StringUtils.isEmpty(requestID)) {
+            return;
+        }
+        new Thread(() -> {
+            try {
+                ensureSharedStorageAccess();
+                notifyNativeResult(requestID, true, SharedStorage.read(sharedStorageRoot(), path, offset, maxBytes).toString());
+            } catch (final Exception e) {
+                notifyNativeResult(requestID, false, SharedStorage.describeError(e));
+            }
+        }, "siyuan-shared-storage").start();
+    }
+
+    void onSharedStorageAccessResult(final ActivityResult result) {
+        final String requestID = takePendingSharedStorageRequest();
+        if (null == requestID) {
+            return;
+        }
+        notifyNativeResult(requestID, true, buildSharedStorageAccess().toString());
+    }
+
+    void onSharedStoragePermissionResult(final boolean granted) {
+        final String requestID = takePendingSharedStorageRequest();
+        if (null == requestID) {
+            return;
+        }
+        notifyNativeResult(requestID, true, buildSharedStorageAccess().toString());
+    }
+
+    boolean hasSharedStorageAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager();
+        }
+        return activity.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private JSONObject buildSharedStorageAccess() {
+        final JSONObject result = new JSONObject();
+        try {
+            result.put("granted", hasSharedStorageAccess());
+        } catch (final Exception e) {
+            Utils.logError("JSAndroid", "build shared storage access result failed", e);
+        }
+        return result;
+    }
+
+    private void launchAllFilesAccessSettings() {
+        try {
+            activity.launchSharedStorageAccessSettings(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + activity.getPackageName())));
+        } catch (final Exception e) {
+            Utils.logError("JSAndroid", "open all files access settings failed, fallback to app details", e);
+            activity.launchSharedStorageAccessSettings(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + activity.getPackageName())));
+        }
+    }
+
+    private void ensureSharedStorageAccess() throws IOException {
+        if (!hasSharedStorageAccess()) {
+            throw new IOException("Shared storage access is not granted");
+        }
+    }
+
+    private File sharedStorageRoot() throws IOException {
+        if (!Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState())) {
+            throw new IOException("Shared storage is unavailable");
+        }
+        final File root = Environment.getExternalStorageDirectory();
+        if (null == root) {
+            throw new IOException("Shared storage is unavailable");
+        }
+        return root.getCanonicalFile();
+    }
+
+    private String takePendingSharedStorageRequest() {
+        synchronized (sharedStorageLock) {
+            final String requestID = pendingSharedStorageRequest;
+            pendingSharedStorageRequest = null;
+            return requestID;
+        }
+    }
+
+    private void clearPendingSharedStorageRequest(final String requestID) {
+        synchronized (sharedStorageLock) {
+            if (null != requestID && requestID.equals(pendingSharedStorageRequest)) {
+                pendingSharedStorageRequest = null;
+            }
+        }
+    }
+
+    private void notifyNativeResult(final String requestID, final boolean ok, final String payload) {
+        if (StringUtils.isEmpty(requestID)) {
+            return;
+        }
+        try {
+            final String script = "window.__siyuanNativeSettle && window.__siyuanNativeSettle("
+                    + JSONObject.quote(requestID) + "," + (ok ? "true" : "false") + ","
+                    + JSONObject.quote(null == payload ? "" : payload) + ");";
+            activity.runOnUiThread(() -> {
+                final WebView webView = activity.webView;
+                if (null != webView) {
+                    webView.evaluateJavascript(script, null);
+                }
+            });
+        } catch (final Exception e) {
+            Utils.logError("JSAndroid", "notify native result failed", e);
         }
     }
 }

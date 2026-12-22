@@ -173,6 +173,18 @@ public class MainActivity extends AppCompatActivity implements com.blankj.utilco
                     jsAndroid.onSaveExportFileResult(result);
                 }
             });
+    private final ActivityResultLauncher<Intent> sharedStorageAccessLauncher = registerForActivityResult(
+            new StartActivityForResult(), result -> {
+                if (null != jsAndroid) {
+                    jsAndroid.onSharedStorageAccessResult(result);
+                }
+            });
+    private final ActivityResultLauncher<String> sharedStoragePermissionLauncher = registerForActivityResult(
+            new RequestPermission(), granted -> {
+                if (null != jsAndroid) {
+                    jsAndroid.onSharedStoragePermissionResult(granted);
+                }
+            });
 
     static String webViewVer;
     static String userAgent;
@@ -963,6 +975,14 @@ public class MainActivity extends AppCompatActivity implements com.blankj.utilco
 
     void launchGalleryPermissionRequest() {
         galleryPermissionLauncher.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE);
+    }
+
+    void launchSharedStorageAccessSettings(final Intent intent) {
+        sharedStorageAccessLauncher.launch(intent);
+    }
+
+    void launchSharedStoragePermissionRequest() {
+        sharedStoragePermissionLauncher.launch(android.Manifest.permission.READ_EXTERNAL_STORAGE);
     }
 
     private void handleAudioPermissionRequest(final PermissionRequest request) {

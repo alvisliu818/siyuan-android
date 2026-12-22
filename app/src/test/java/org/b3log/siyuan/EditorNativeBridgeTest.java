@@ -33,8 +33,19 @@ public final class EditorNativeBridgeTest {
         assertEquals("[\"line one\\nline two\"]", bridge.invoke(capability, "readClipboard", "[]"));
         assertEquals("", bridge.invoke(capability, "onGalleryPermissionResult", "[true]"));
         assertEquals("", bridge.invoke(capability, "setWebViewFocusable", "[1]"));
-        assertEquals("", bridge.invoke(capability, "setWebViewFocusable", "[true]"));
+        assertEquals("[null]", bridge.invoke(capability, "setWebViewFocusable", "[true]"));
         verify(implementation).setWebViewFocusable(true);
+    }
+
+    @Test
+    public void dispatchesAsyncMethodsAndAcknowledgesVoidResults() {
+        final JSAndroid implementation = mock(JSAndroid.class);
+        final EditorNativeBridge bridge = new EditorNativeBridge(implementation);
+        final String capability = capability(bridge);
+
+        assertEquals("[null]", bridge.invoke(capability, "listSharedDirAsync", "[\"request-1\",\"Download\"]"));
+        assertEquals("", bridge.invoke(capability, "listSharedDirAsync", "[\"request-1\"]"));
+        verify(implementation).listSharedDirAsync("request-1", "Download");
     }
 
     private static String capability(final EditorNativeBridge bridge) {
